@@ -79,6 +79,67 @@ python benchmark_pretrain.py "${args[@]}" --variant loop --fused --fused-output
 python -m pytest -q test_fineweb.py test_modern.py test_progress_probes.py
 ```
 
+### Sequence distillation from the frozen modern checkpoint
+
+This pilot trains the student on answers written by two teachers and a small
+set of questions with exact programmatic answers. It uses the student's GPT-2
+tokenizer throughout. No token mapping between vocabularies is needed.
+
+| Source | Train | Validation | How answers are obtained |
+| --- | ---: | ---: | --- |
+| Open | 7,000 | 350 | First short user/assistant pairs from [Smol-SmolTalk](https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk), training shard 0, Smol-Magpie-Ultra short subset |
+| Program | 2,000 | 100 | Counting, skip counting, arithmetic, sorting, comparisons and copying |
+| Local teacher | 1,000 | 50 | Short explanations for word problems with an independently computed integer key |
+
+The [SmolTalk dataset card](https://huggingface.co/datasets/HuggingFaceTB/smoltalk)
+describes the Llama-3.1-405B-Instruct generation process and licensing of the
+Smol-Magpie-Ultra subset. The downloader pins the source revision and checks the
+shard digest. The length, language and topic filters are heuristic. Generated
+answers can contain errors. The local teacher gets the question alone. Its final
+integer must match the program's answer, but an explanation can still be wrong.
+
+The proportions apply to **examples**. The manifest records actual input and
+supervised token counts separately. Longer answers contribute more tokens to the
+loss. Normalized questions are unique across both splits, and generated problem
+keys are unique. They can share templates. Validation tests new examples of these
+tasks and cannot establish broad reasoning ability.
+
+Run the following from the chapter directory. Use a fresh directory outside the
+repository. The example uses a locally obtained Qwen3.5-4B Q4_K_M GGUF and
+llama.cpp with JSON Schema support. Adjust the number of slots for available RAM
+and VRAM. Run teacher inference separately from student optimization.
+
+```bash
+B=~/distill-pilot
+mkdir -p "$B"
+python distill_open.py --cache "$B/cache" --output "$B/open.jsonl" --count 8000
+
+# In a second terminal, set MODEL to the local teacher GGUF file.
+llama-server --offline -m "$MODEL" --alias qwen35-4b-q4km --host 127.0.0.1 --port 18894 \
+  -ngl all -np 8 -c 4096 -b 512 -ub 128 --reasoning off --no-webui --cache-ram 0 --no-cache-prompt
+
+# Back in the first terminal. This command can continue a partially populated cache.
+python distill_teacher.py --port 18894 --model qwen35-4b-q4km --jobs 8 --output "$B/teacher.jsonl"
+# Stop the local server after generation.
+python distill_mix.py --open-data "$B/open.jsonl" --teacher-data "$B/teacher.jsonl" --output "$B/data"
+
+# Wait for successful completion of the base run and a frozen step 30000 checkpoint.
+python distill_train.py --checkpoint ~/modern/step-30000.pt --expect-step 30000 \
+  --data "$B/data" --run "$B/student" --epochs 1 --batch-size 4 --lr 1e-5 --fused
+python -m pytest -q test_distill_*.py
+```
+
+The trainer starts a new optimizer, masks the prompt and padding, and includes
+the answer and EOS in the loss. It accumulates eight microbatches per update
+and weights them by supervised token count. Omit `--fused` to use the native path.
+`metrics.jsonl` contains a baseline at epoch zero followed by one record per epoch.
+Compare loss by source, exact program answers, fixed completion probes, and
+`teacher_numbers` for up to 80 greedily generated tokens per word problem.
+Check the format count alongside numerical accuracy. Exact string match is a
+poor quality measure for open-ended text. The best fine-tuned epoch is written to
+a separate `best.pt` even if it does not beat the baseline. Keep the base for
+comparison and check `beats_baseline` before selecting a candidate.
+
 ## Single GPU speed comparisons
 
 As mentioned above, I plan to elaborate more on the changes in the future. For now, this section contains a simple performance overview in terms of tokens/second for each modification. All experiments were run on A100 GPUs.

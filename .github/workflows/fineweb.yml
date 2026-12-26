@@ -1,7 +1,7 @@
 name: FineWeb training checks
 on:
   pull_request:
-    branches: [nov7]
+    branches: [nov7, 'codex/modern-5080-pretrain']
     paths:
       - 'ch05/10_llm-training-speed/*.py'
       - '.github/workflows/fineweb.yml'
@@ -26,5 +26,5 @@ jobs:
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
           python -m pip install numpy pyarrow tiktoken tensorboard pytest ruff
-      - run: ruff check 03_train_from_scratch.py fineweb_dataloader.py modern_gpt.py benchmark_pretrain.py progress_probes.py test_fineweb.py test_modern.py test_progress_probes.py
-      - run: python -m pytest -q test_fineweb.py test_modern.py test_progress_probes.py
+      - run: ruff check 03_train_from_scratch.py fineweb_dataloader.py modern_gpt.py benchmark_pretrain.py progress_probes.py distill_*.py test_fineweb.py test_modern.py test_progress_probes.py test_distill_*.py
+      - run: python -m pytest -q test_fineweb.py test_modern.py test_progress_probes.py test_distill_*.py
