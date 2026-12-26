@@ -12,6 +12,7 @@ import importlib
 import json
 import math
 import random
+import re
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -29,6 +30,7 @@ class Example(NamedTuple):
     source: str
     inputs: torch.Tensor
     labels: torch.Tensor
+    expected: str | None = None
 
 
 def load_pairs(path, tokenizer, context_length, seen):
@@ -50,7 +52,10 @@ def load_pairs(path, tokenizer, context_length, seen):
                 raise ValueError(f"Example exceeds context at {path}:{number}")
             x = torch.tensor(prefix + target[:-1])
             y = torch.tensor([IGNORE] * (len(prefix) - 1) + target)
-            rows.append(Example(source, x, y))
+            expected = item.get("expected") if source == "teacher" else None
+            if expected is not None and (not isinstance(expected, str) or not re.fullmatch(r"[1-9][0-9]*", expected)):
+                raise ValueError(f"Invalid answer key at {path}:{number}")
+            rows.append(Example(source, x, y, expected))
     if not rows:
         raise ValueError(f"No examples in {path}")
     return rows
@@ -93,8 +98,47 @@ def train_epoch(model, rows, optimizer, device, batch_size, epoch):
     return {"train_loss": total_loss / tokens, "answer_tokens": tokens, "train_seconds": time.perf_counter() - start}
 
 
+def final_number(text):
+    """Accept a single explicit final integer, never a number in the explanation."""
+    match = re.search(r"(?<!\S)Final:[ \t]*([0-9]+)\.?\s*\Z", text)
+    return int(match[1]) if match and text.count("Final:") == 1 else None
+
+
+def teacher_numbers(model, rows, tokenizer, device, batch_size, context_length):
+    """Decode without teacher forcing. Stop each response separately at EOS."""
+    correct = formatted = 0
+    size = min(4, batch_size)
+    for start in range(0, len(rows), size):
+        group = rows[start:start + size]
+        # The first non-masked label is predicted by the last token of "Answer:".
+        prefixes = [r.inputs[:int((r.labels == IGNORE).sum()) + 1].tolist() for r in group]
+        answers = [[] for _ in group]
+        active = list(range(len(group)))
+        for _ in range(80):
+            contexts = [torch.tensor((prefixes[i] + answers[i])[-context_length:]) for i in active]
+            ids = pad_sequence(contexts, batch_first=True).to(device)
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                logits = model(ids)
+            last = [len(x) - 1 for x in contexts]
+            tokens = logits[list(range(len(active))), last, :tokenizer.n_vocab].argmax(-1).tolist()
+            del logits
+            remaining = []
+            for i, token in zip(active, tokens, strict=True):
+                if token != tokenizer.eot_token:
+                    answers[i].append(token)
+                    remaining.append(i)
+            active = remaining
+            if not active:
+                break
+        for row, answer in zip(group, answers, strict=True):
+            number = final_number(tokenizer.decode(answer))
+            formatted += number is not None
+            correct += number == int(row.expected)
+    return {"correct": correct, "formatted": formatted, "total": len(rows)}
+
+
 @torch.inference_mode()
-def evaluate(model, rows, tokenizer, device, batch_size):
+def evaluate(model, rows, tokenizer, device, batch_size, context_length=1024):
     model.eval()
     by_source = {}
     total_loss = total_tokens = 0
@@ -117,7 +161,11 @@ def evaluate(model, rows, tokenizer, device, batch_size):
         total_tokens += tokens
     if not math.isfinite(total_loss):
         raise FloatingPointError("Non-finite validation loss")
-    return {"val_loss": total_loss / total_tokens, "by_source": by_source, "probes": run_probes(model, tokenizer, device)}
+    report = {"val_loss": total_loss / total_tokens, "by_source": by_source, "probes": run_probes(model, tokenizer, device)}
+    questions = [r for r in rows if r.source == "teacher" and r.expected is not None]
+    if questions:
+        report["teacher_numbers"] = teacher_numbers(model, questions, tokenizer, device, batch_size, min(1024, context_length))
+    return report
 
 
 def main(args):
@@ -152,7 +200,7 @@ def main(args):
             report = {"epoch": epoch, "source_step": state["step"], "lr": args.lr}
             if epoch:
                 report.update(train_epoch(model, train, optimizer, device, args.batch_size, epoch))
-            report.update(evaluate(model, val, tokenizer, device, args.batch_size))
+            report.update(evaluate(model, val, tokenizer, device, args.batch_size, cfg["context_length"]))
             if epoch == 0:
                 baseline = report["val_loss"]
             report["beats_baseline"] = report["val_loss"] < baseline

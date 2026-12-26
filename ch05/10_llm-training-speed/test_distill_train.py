@@ -139,3 +139,45 @@ def test_chunked_output_ignores_prompt_and_padding():
     chunked.backward()
     diff = (ref.out_head.weight.grad - fused.out_head.weight.grad).norm()
     assert diff < 0.04 * ref.out_head.weight.grad.norm()
+
+
+def test_explicit_final_number():
+    assert sft.final_number("2 + 3 is 5.\nFinal: 5.\n") == 5
+    for text in ("The result is 5.", "NotFinal: 5", "Final: 5.8", "Final: 50x", "Final: 5/7", "Final: 1\nFinal: 5"):
+        assert sft.final_number(text) is None
+
+
+def test_teacher_numbers_free_run(tmp_path, monkeypatch):
+    instruction = " Explain briefly, then give the number after 'Final:'."
+    completions = {
+        "A": "Final: 5", "Longer B": "I get 5.\nFinal: 7", "C": "The answer is 5.",
+        "D": "Final: 5.9", "E": "z" * 81,
+    }
+    items = [{"source": "teacher", "prompt": q + instruction, "answer": "GOLD\nFinal: 5", "expected": "5"}
+             for q in completions]
+    items.append({"source": "teacher", "prompt": "No key", "answer": "GOLD"})
+    path = tmp_path / "val.jsonl"
+    path.write_text("".join(json.dumps(item) + "\n" for item in items))
+    rows = sft.load_pairs(path, Characters, 256, set())
+
+    class Scripted(torch.nn.Module):
+        def forward(self, ids):
+            scores = torch.zeros(*ids.shape, 129)
+            scores[:, :, 128] = 10  # padded output must never be generated
+            for i, seq in enumerate(ids):
+                text = Characters.decode(seq.tolist()).rstrip("\x00")
+                if "GOLD" in text:  # teacher-forced validation only
+                    continue
+                assert len(ids) <= 4
+                prompt, generated = text.split(instruction + "\nAnswer:")
+                response = completions[prompt.removeprefix("Question: ")]
+                assert response.startswith(generated) and len(generated) < 80
+                token = ord(response[len(generated)]) if len(generated) < len(response) else Characters.eot_token
+                scores[i, len(text) - 1, token] = 5
+            return scores
+
+    monkeypatch.setattr(sft, "run_probes", lambda *a: {})
+    report = sft.evaluate(Scripted(), rows, Characters, torch.device("cpu"), 8)
+    assert report["by_source"]["teacher"]["total"] == 6
+    assert report["by_source"]["teacher"]["exact_match"] == 0
+    assert report["teacher_numbers"] == {"correct": 1, "formatted": 2, "total": 5}
