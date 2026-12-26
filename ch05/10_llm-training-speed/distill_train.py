@@ -8,6 +8,7 @@ epochs. Check beats_baseline before preferring that student over the original we
 """
 
 import argparse
+import hashlib
 import importlib
 import json
 import math
@@ -31,6 +32,7 @@ class Example(NamedTuple):
     inputs: torch.Tensor
     labels: torch.Tensor
     expected: str | None = None
+    task: str | None = None
 
 
 def load_pairs(path, tokenizer, context_length, seen):
@@ -55,7 +57,7 @@ def load_pairs(path, tokenizer, context_length, seen):
             expected = item.get("expected") if source == "teacher" else None
             if expected is not None and (not isinstance(expected, str) or not re.fullmatch(r"[1-9][0-9]*", expected)):
                 raise ValueError(f"Invalid answer key at {path}:{number}")
-            rows.append(Example(source, x, y, expected))
+            rows.append(Example(source, x, y, expected, item.get("task")))
     if not rows:
         raise ValueError(f"No examples in {path}")
     return rows
@@ -68,7 +70,7 @@ def batches(rows, batch_size):
         chunk = ordered[i:i + batch_size]
         x = pad_sequence([r.inputs for r in chunk], batch_first=True)
         y = pad_sequence([r.labels for r in chunk], batch_first=True, padding_value=IGNORE)
-        yield x, y, int((y != IGNORE).sum())
+        yield x, y, int((y != IGNORE).sum()), chunk
 
 
 def train_epoch(model, rows, optimizer, device, batch_size, epoch):
@@ -80,9 +82,9 @@ def train_epoch(model, rows, optimizer, device, batch_size, epoch):
     start = time.perf_counter()
     for i in range(0, len(rows), group_size):
         group = list(batches(shuffled[i:i + group_size], batch_size))
-        count = sum(n for _, _, n in group)
+        count = sum(n for _, _, n, _ in group)
         optimizer.zero_grad(set_to_none=True)
-        for x, y, n in group:
+        for x, y, n, _ in group:
             loss, logits = pretrain.forward_loss(model, (x, y), device)
             del logits
             value = loss.item()
@@ -140,18 +142,25 @@ def teacher_numbers(model, rows, tokenizer, device, batch_size, context_length):
 @torch.inference_mode()
 def evaluate(model, rows, tokenizer, device, batch_size, context_length=1024):
     model.eval()
-    by_source = {}
+    by_source, skills = {}, {}
     total_loss = total_tokens = 0
     for source in sorted({r.source for r in rows}):
         subset = [r for r in rows if r.source == source]
         loss_sum = tokens = correct = 0
-        for x, y, n in batches(subset, batch_size):
+        for x, y, n, chunk in batches(subset, batch_size):
             loss, logits = pretrain.forward_loss(model, (x, y), device)
             loss_sum += loss.item() * n
             tokens += n
             # Matching every greedy prediction through EOS implies an exact free-running match.
             pred = logits[..., :tokenizer.n_vocab].argmax(-1).cpu()
-            correct += int(((pred == y) | (y == IGNORE)).all(dim=1).sum())
+            matches = ((pred == y) | (y == IGNORE)).all(dim=1).tolist()
+            correct += sum(matches)
+            if source == "program":
+                for row, hit in zip(chunk, matches, strict=True):
+                    if row.task:
+                        counts = skills.setdefault(row.task, {"total": 0, "correct": 0})
+                        counts["total"] += 1
+                        counts["correct"] += int(hit)
             del logits
         by_source[source] = {
             "loss": loss_sum / tokens, "tokens": tokens, "correct": correct,
@@ -162,10 +171,21 @@ def evaluate(model, rows, tokenizer, device, batch_size, context_length=1024):
     if not math.isfinite(total_loss):
         raise FloatingPointError("Non-finite validation loss")
     report = {"val_loss": total_loss / total_tokens, "by_source": by_source, "probes": run_probes(model, tokenizer, device)}
+    report["program_tasks"] = skills
     questions = [r for r in rows if r.source == "teacher" and r.expected is not None]
     if questions:
         report["teacher_numbers"] = teacher_numbers(model, questions, tokenizer, device, batch_size, min(1024, context_length))
     return report
+
+
+def verify_mix(data):
+    """Validate the files named by a published manifest before any optimizer step."""
+    manifest = json.loads((data / "manifest.json").read_text(encoding="utf-8"))
+    for split in ("train", "val"):
+        path = data / f"{split}.jsonl"
+        if hashlib.sha256(path.read_bytes()).hexdigest() != manifest[split]["sha256"]:
+            raise ValueError(f"Changed {split} data")
+    return manifest
 
 
 def main(args):
@@ -182,6 +202,9 @@ def main(args):
     cfg = state["schedule"]["config"]
     if cfg.get("architecture") != "modern":
         raise ValueError("Expected a modern pretraining checkpoint")
+    if args.expect_step is not None and state["step"] != args.expect_step:
+        raise ValueError(f"Expected checkpoint step {args.expect_step}, got {state['step']}")
+    manifest = verify_mix(args.data) if (args.data / "manifest.json").exists() else None
     tokenizer = tiktoken.get_encoding("gpt2")
     seen = set()
     train, val = [load_pairs(args.data / name, tokenizer, cfg["context_length"], seen) for name in ("train.jsonl", "val.jsonl")]
@@ -194,6 +217,8 @@ def main(args):
         group["lr"] = args.lr
 
     args.run.mkdir(parents=True)
+    if manifest is not None:
+        (args.run / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     best = math.inf
     with (args.run / "metrics.jsonl").open("x", encoding="utf-8") as log:
         for epoch in range(args.epochs + 1):
@@ -225,6 +250,7 @@ if __name__ == "__main__":
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--expect-step", type=int, help="Refuse to train from any other base step")
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--fused", action="store_true", help="Use Liger kernels and chunked linear cross entropy on CUDA")
     main(parser.parse_args())

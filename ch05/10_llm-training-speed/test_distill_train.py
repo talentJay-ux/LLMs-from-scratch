@@ -37,7 +37,7 @@ def test_supervision_and_leakage(tmp_path):
     answer = Characters.encode(" abc")
     assert rows[0].inputs.tolist() == prefix + answer
     assert rows[0].labels.tolist() == [-100] * (len(prefix) - 1) + answer + [127]
-    x, y, count = next(sft.batches(rows, 2))
+    x, y, count, _ = next(sft.batches(rows, 2))
     assert count == len(answer) + 1 + len(" y") + 1
     assert x.shape == y.shape
     assert (y[0, len(rows[1].labels):] == -100).all()
@@ -56,7 +56,7 @@ def test_per_source_exact_match_and_token_weighting(monkeypatch):
             return output
 
     rows = [
-        sft.Example("program", torch.tensor([1, 126]), torch.tensor([-100, 127])),
+        sft.Example("program", torch.tensor([1, 126]), torch.tensor([-100, 127]), task="count"),
         sft.Example("open", torch.tensor([2, 3, 4]), torch.tensor([-100, 4, 127])),
         sft.Example("open", torch.tensor([126]), torch.tensor([127])),
     ]
@@ -64,8 +64,9 @@ def test_per_source_exact_match_and_token_weighting(monkeypatch):
     monkeypatch.setattr(sft, "run_probes", lambda *a: {})
     report = sft.evaluate(model, rows, Characters, torch.device("cpu"), 2)
     assert report["by_source"]["program"]["exact_match"] == 1
+    assert report["program_tasks"]["count"] == {"total": 1, "correct": 1}
     assert report["by_source"]["open"]["exact_match"] == 0.5
-    x, y, n = next(sft.batches(rows, 3))
+    x, y, n, _ = next(sft.batches(rows, 3))
     assert n == 4
     expected = F.cross_entropy(model(x).flatten(0, 1), y.flatten())
     assert report["val_loss"] == pytest.approx(expected.item())
@@ -77,7 +78,7 @@ def test_accumulation_matches_padded_update(tmp_path):
     rows = sft.load_pairs(path, Characters, 128, set())
     model = torch.nn.Embedding(128, 128)
     optimizer = torch.optim.SGD(model.parameters(), lr=1)
-    x, y, n = next(sft.batches(rows, 2))
+    x, y, n, _ = next(sft.batches(rows, 2))
     loss = F.cross_entropy(model(x).flatten(0, 1), y.flatten())
     grad, = torch.autograd.grad(loss, model.parameters())
     expected = model.weight.detach() - grad
@@ -101,7 +102,11 @@ def test_student_preserves_source_and_measures_base(tmp_path, monkeypatch):
     write(tmp_path / "train.jsonl", [("program", "2+1", "3"), ("teacher", "What color is grass?", "Green")])
     write(tmp_path / "val.jsonl", [("program", "3+4", "7"), ("open", "Translate hello", "hola")])
     args = SimpleNamespace(checkpoint=path, data=tmp_path, run=tmp_path / "student",
-                           batch_size=1, epochs=1, lr=1e-5, fused=False)
+                           batch_size=1, epochs=1, lr=1e-5, fused=False, expect_step=500)
+    with pytest.raises(ValueError, match="Expected checkpoint step"):
+        sft.main(args)
+    assert not args.run.exists()
+    args.expect_step = 30000
     sft.main(args)
     assert path.read_bytes() == original
     base, tuned = [json.loads(line) for line in (args.run / "metrics.jsonl").read_text().splitlines()]
