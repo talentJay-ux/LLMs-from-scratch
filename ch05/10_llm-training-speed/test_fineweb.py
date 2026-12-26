@@ -95,6 +95,15 @@ def test_schedule_and_alarm():
         train.check_collapse(state, {"val_loss": float("nan"), "top1_share": 1.0})
 
 
+def test_val_warning_does_not_stop_training():
+    state = {"best_val": 4.0, "min_share": 0.1, "bad_evals": 0}
+    for n in range(1, 4):
+        assert not train.check_collapse(state, {"val_loss": 4.21, "top1_share": 0.1})
+        assert state["val_warnings"] == n
+    assert not train.check_collapse(state, {"val_loss": 4.1, "top1_share": 0.1})
+    assert state["val_warnings"] == 0
+
+
 def test_resume_matches_uninterrupted(corpus, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(train.tiktoken, "get_encoding", lambda _: Encoder())

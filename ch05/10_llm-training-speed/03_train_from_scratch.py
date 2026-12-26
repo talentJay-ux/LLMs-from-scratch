@@ -258,6 +258,11 @@ def check_collapse(state, metrics):
     val, share = metrics["val_loss"], metrics["top1_share"]
     if not all(math.isfinite(v) for v in metrics.values()):
         raise FloatingPointError("Non-finite validation metrics")
+    # Three regressions against the best of the previous 20 evaluations
+    # warrant a diagnostic snapshot, even without repetitive output.
+    recent = state.get("recent_vals", [state["best_val"]])
+    state["val_warnings"] = state.get("val_warnings", 0) + 1 if val > 1.05 * min(recent) else 0
+    state["recent_vals"] = (recent + [val])[-20:]
     bad = val > 1.2 * state["best_val"] and share > max(0.35, 2 * state["min_share"])
     state["bad_evals"] = state["bad_evals"] + 1 if bad else 0
     state["best_val"] = min(val, state["best_val"])
@@ -334,7 +339,7 @@ def main(args, config=GPT_CONFIG):
     eval_ids = held_out_indices(train, val, tokenizer.eot_token)[:64]
     if args.resume and state.get("eval_ids", list(range(64))) != eval_ids:
         print("New shards revealed duplicate validation blocks. Resetting the validation alarm baseline.")
-        state.update(best_val=math.inf, min_share=1., bad_evals=0)
+        state.update(best_val=math.inf, min_share=1., bad_evals=0, recent_vals=[math.inf], val_warnings=0)
     state["eval_ids"] = eval_ids
     val_loader = DataLoader(val, batch_size=min(4, args.batch_size), sampler=eval_ids)
     # A crash may leave logs ahead of the last atomic checkpoint.
@@ -378,11 +383,16 @@ def main(args, config=GPT_CONFIG):
                 }
                 if device.type == "cuda":
                     stats["peak_GiB"] = torch.cuda.max_memory_allocated() / 2**30
+                    stats["reserved_GiB"] = torch.cuda.max_memory_reserved() / 2**30
                 if step == 1 or step % 50 == 0 or step == stop:
                     metrics = evaluate_model(model, val_loader, device)
                     stats.update(metrics)
                     if check_collapse(state, metrics):
                         raise FloatingPointError(f"Possible collapse after three bad evaluations: {metrics}")
+                    stats["val_warnings"] = state["val_warnings"]
+                    if state["val_warnings"] == 3:
+                        print(f"Warning at step {step}: validation loss up over 5% for three evaluations")
+                        save_checkpoint(args.run / f"warning-{step}.pt", model, optimizer, state)
             except FloatingPointError as error:
                 # Do not replace the last good checkpoint with a broken model.
                 diagnostic = {"step": step, "first_block": (step - 1) * blocks_per_step, "reason": str(error)}
@@ -399,6 +409,10 @@ def main(args, config=GPT_CONFIG):
                     writer.add_text(name, stats[name], step)
                 if not state["bad_evals"]:
                     save_checkpoint(latest, model, optimizer, state)
+                    # latest.pt is atomically replaced, so a hard link keeps these weights frozen.
+                    archive = args.run / f"step-{step}.pt"
+                    if step % 2500 == 0 and not archive.exists():
+                        archive.hardlink_to(latest)
             print(json.dumps(stats), file=log, flush=True)
             if step % 10 == 0 or spike or "val_loss" in stats:
                 print(
