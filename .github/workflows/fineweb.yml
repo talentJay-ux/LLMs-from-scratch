@@ -1,0 +1,30 @@
+name: FineWeb training checks
+on:
+  pull_request:
+    branches: [nov7]
+    paths:
+      - 'ch05/10_llm-training-speed/*.py'
+      - '.github/workflows/fineweb.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ch05/10_llm-training-speed
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU test dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
+          python -m pip install numpy pyarrow tiktoken tensorboard pytest ruff
+      - run: ruff check 03_train_from_scratch.py fineweb_dataloader.py modern_gpt.py benchmark_pretrain.py progress_probes.py test_fineweb.py test_modern.py test_progress_probes.py
+      - run: python -m pytest -q test_fineweb.py test_modern.py test_progress_probes.py

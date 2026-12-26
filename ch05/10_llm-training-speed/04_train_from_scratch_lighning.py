@@ -464,7 +464,6 @@ def main(gpt_config, settings):
 
 if __name__ == "__main__":
     os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-    os.environ["HF_TOKEN"] = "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"
 
     GPT_CONFIG_124M = {
         "vocab_size": 50304,     # Vocabulary size

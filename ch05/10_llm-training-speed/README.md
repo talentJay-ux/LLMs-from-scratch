@@ -26,6 +26,59 @@ I plan to expand on the differences in a more detailed write-up sometime in the 
 
 
 &nbsp;
+## Local FineWeb training and architecture experiments
+
+[03_train_from_scratch.py](03_train_from_scratch.py) trains one decoder from random weights.
+Use distinct run directories for each architecture. All three use GPT-2 token IDs, untied
+embeddings, a 1,024-token context, width 768 and 131,072 tokens per optimizer update by default.
+
+| Model | Parameters | Layers executed per token |
+| --- | ---: | --- |
+| `gpt` (default) | 163,081,728 | 12 independent blocks, learned positions, LayerNorm and GELU |
+| `modern` | 163,400,448 | 12 independent blocks, RoPE, RMSNorm, 12 query heads and 4 KV heads, SwiGLU with width 2,432 |
+| `loop` | 134,689,536 | 2 initial blocks, the same 4 middle blocks twice, 2 final blocks |
+
+The loop has eight distinct blocks and twelve executions. Gradients flow through both passes.
+The plain implementation uses PyTorch SDPA and packed projections. On BF16 CUDA, `--fused`
+enables Liger kernels for RMSNorm, rotary embeddings, packed SwiGLU and cross entropy.
+Adding `--fused-output` computes the vocabulary projection and cross entropy in chunks
+during training. Validation and generation still return full logits. Kernel choices do
+not change checkpoint tensor names. Switching kernels can change BF16 rounding.
+
+Run from this directory with PyTorch 2.10, numpy, pyarrow, tiktoken and tensorboard installed.
+The download option also needs huggingface_hub. Set DATA to a directory with prepared
+shards to reuse it and omit the download command.
+
+```bash
+DATA=~/fineweb
+python fineweb_dataloader.py --data "$DATA" --download
+# Optional for the fused CUDA path
+python -m pip install liger-kernel==0.8.7
+python 03_train_from_scratch.py --model modern --fused --fused-output --batch-size 8 --data "$DATA" --run ~/modern --stop-after 500
+python 03_train_from_scratch.py --model modern --fused --fused-output --batch-size 8 --data "$DATA" --run ~/modern --resume
+```
+
+The default schedule warms up for 2,861 updates, then decays from 0.0003 to 0.00003
+at step 30,000 (3,932,160,000 tokens). A pilot keeps this schedule. Checkpoints and
+fixed completion probes run every 500 steps and at the requested stopping point.
+Every 2,500 steps an additional hard link preserves the snapshot. Re-evaluate frozen
+weights with `python progress_probes.py ~/modern/step-*.pt`. Probe accuracy requires
+an exact greedy completion. These few prompts are diagnostics, not a general reasoning score.
+
+For a controlled throughput comparison, run each configuration separately on the same
+data and hardware. The timer covers data loading, gradient accumulation, clipping and
+the optimizer update. It excludes validation, sampling and checkpoint I/O.
+
+```bash
+args=(--data "$DATA" --batch-size 8 --warmup 3 --steps 8)
+python benchmark_pretrain.py "${args[@]}" --variant gpt
+python benchmark_pretrain.py "${args[@]}" --variant modern
+python benchmark_pretrain.py "${args[@]}" --variant modern --fused
+python benchmark_pretrain.py "${args[@]}" --variant modern --fused --fused-output
+python benchmark_pretrain.py "${args[@]}" --variant loop --fused --fused-output
+python -m pytest -q test_fineweb.py test_modern.py test_progress_probes.py
+```
+
 ## Single GPU speed comparisons
 
 As mentioned above, I plan to elaborate more on the changes in the future. For now, this section contains a simple performance overview in terms of tokens/second for each modification. All experiments were run on A100 GPUs.

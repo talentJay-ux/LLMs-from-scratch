@@ -4,70 +4,32 @@
 # Code: https://github.com/rasbt/LLMs-from-scratch
 
 
-import os
-import time
+"""Single-GPU GPT pretraining from random weights on local FineWeb blocks.
 
-import matplotlib.pyplot as plt
-import torch
-import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
+    python 03_train_from_scratch.py --data ~/fineweb --run ~/run1 --batch-size 8 --stop-after 100
+    python 03_train_from_scratch.py --data ~/fineweb --run ~/run1 --batch-size 8 --resume
+
+To move to an H100, copy the same prepared data and latest.pt, then change
+--batch-size to 64. Gradient accumulation preserves tokens per optimizer step.
+"""
+
+import argparse
+import json
+import math
+import time
+from pathlib import Path
+
 import tiktoken
+import torch
+from fineweb_dataloader import LocalBlocks, held_out_indices
+from modern_gpt import LOOP_CONFIG, MODERN_CONFIG, ModernGPT
+from progress_probes import run_probes
+from torch import nn
+from torch.nn.utils import clip_grad_norm_
+from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
-import fineweb_dataloader
-from dotenv import load_dotenv
-from pathlib import Path
-import math
-from torch.amp import autocast
-from torch.nn.utils import clip_grad_norm_
 
-#####################################
-# Chapter 2
-#####################################
-
-
-class GPTDatasetV1(Dataset):
-    def __init__(self, txt, tokenizer, max_length, stride):
-        self.input_ids = []
-        self.target_ids = []
-
-        # Tokenize the entire text
-        token_ids = tokenizer.encode(txt, allowed_special={"<|endoftext|>"})
-
-        # Use a sliding window to chunk the book into overlapping sequences of max_length
-        for i in range(0, len(token_ids) - max_length, stride):
-            input_chunk = token_ids[i:i + max_length]
-            target_chunk = token_ids[i + 1: i + max_length + 1]
-            self.input_ids.append(torch.tensor(input_chunk))
-            self.target_ids.append(torch.tensor(target_chunk))
-
-    def __len__(self):
-        return len(self.input_ids)
-
-    def __getitem__(self, idx):
-        return self.input_ids[idx], self.target_ids[idx]
-
-
-def create_dataloader_v1(txt, batch_size=4, max_length=256,
-                         stride=128, shuffle=True, drop_last=True, num_workers=0):
-    # Initialize the tokenizer
-    tokenizer = tiktoken.get_encoding("gpt2")
-
-    # Create dataset
-    dataset = GPTDatasetV1(txt, tokenizer, max_length, stride)
-
-    # Create dataloader
-    dataloader = DataLoader(
-        dataset, batch_size=batch_size, shuffle=shuffle, drop_last=drop_last, num_workers=num_workers,
-        pin_memory=True
-    )
-
-    return dataloader
-
-
-#####################################
-# Chapter 3
-#####################################
 class PyTorchMultiHeadAttention(nn.Module):
     def __init__(self, d_in, d_out, num_heads, dropout=0.0, qkv_bias=False):
         super().__init__()
@@ -83,7 +45,7 @@ class PyTorchMultiHeadAttention(nn.Module):
         self.dropout = dropout
 
     def forward(self, x):
-        batch_size, num_tokens, embed_dim = x.shape
+        batch_size, num_tokens, _embed_dim = x.shape
 
         # (b, num_tokens, embed_dim) --> (b, num_tokens, 3 * embed_dim)
         qkv = self.qkv(x)
@@ -174,7 +136,7 @@ class GPTModel(nn.Module):
         self.out_head = nn.Linear(cfg["emb_dim"], cfg["vocab_size"], bias=False)
 
     def forward(self, in_idx):
-        batch_size, seq_len = in_idx.shape
+        _batch_size, seq_len = in_idx.shape
         tok_embeds = self.tok_emb(in_idx)
         pos_embeds = self.pos_emb(torch.arange(seq_len, device=in_idx.device))
         x = tok_embeds + pos_embeds  # Shape [batch_size, num_tokens, emb_size]
@@ -185,409 +147,319 @@ class GPTModel(nn.Module):
         return logits
 
 
-def generate_text_simple(model, idx, max_new_tokens, context_size):
-    # idx is (B, T) array of indices in the current context
-    for _ in range(max_new_tokens):
-
-        # Crop current context if it exceeds the supported context size
-        # E.g., if LLM supports only 5 tokens, and the context size is 10
-        # then only the last 5 tokens are used as context
-        idx_cond = idx[:, -context_size:]
-
-        # Get the predictions
-        with torch.no_grad():
-            logits = model(idx_cond)
-
-        # Focus only on the last time step
-        # (batch, n_token, vocab_size) becomes (batch, vocab_size)
-        logits = logits[:, -1, :]
-
-        # Get the idx of the vocab entry with the highest logits value
-        idx_next = torch.argmax(logits, dim=-1, keepdim=True)  # (batch, 1)
-
-        # Append sampled index to the running sequence
-        idx = torch.cat((idx, idx_next), dim=1)  # (batch, n_tokens+1)
-
-    return idx
-
-#####################################
-# Chapter 5
-#####################################
+# The book's input embedding and output head are separate (163,081,728 parameters).
+GPT_CONFIG = {
+    "vocab_size": 50304,
+    "context_length": 1024,
+    "emb_dim": 768,
+    "n_heads": 12,
+    "n_layers": 12,
+    "drop_rate": 0.0,
+    "qkv_bias": False,
+}
 
 
-def text_to_token_ids(text, tokenizer):
-    encoded = tokenizer.encode(text, allowed_special={"<|endoftext|>"})
-    encoded_tensor = torch.tensor(encoded).unsqueeze(0)  # add batch dimension
-    return encoded_tensor
+MODEL_CONFIGS = {"gpt": GPT_CONFIG, "modern": MODERN_CONFIG, "loop": LOOP_CONFIG}
 
 
-def token_ids_to_text(token_ids, tokenizer):
-    flat = token_ids.squeeze(0)  # remove batch dimension
-    return tokenizer.decode(flat.tolist())
-
-def calc_loss_batch(input_batch, target_batch, model, device, debug_printer=None, step=None):
-    input_batch, target_batch = input_batch.to(device), target_batch.to(device)
-    logits = model(input_batch)
-    loss = torch.nn.functional.cross_entropy(logits.flatten(0, 1), target_batch.flatten())
-
-    if debug_printer is not None:
-        debug_printer.log_large_loss(
-            logits=logits, loss=loss, step=step,
-            input_ids=input_batch, target_ids=target_batch
-        )
-
-    return loss
-
-def calc_loss_loader(data_loader, model, device, num_batches=None):
-    total_loss = 0.
-    if len(data_loader) == 0:
-        return float("nan")
-    elif num_batches is None:
-        num_batches = len(data_loader)
-    else:
-        num_batches = min(num_batches, len(data_loader))
-    for i, (input_batch, target_batch) in enumerate(data_loader):
-        if i < num_batches:
-            loss = calc_loss_batch(input_batch, target_batch, model, device)
-            total_loss += loss.item()
-        else:
-            break
-    return total_loss / num_batches
-
-def calculate_learning_rate(global_step, total_global_step):
-    initial_lr = 0.0001
-    peak_lr = 0.0005
-    min_lr = 0.1 * initial_lr
-
-    warmup_steps = int(0.2 * total_global_step)
-    lr_increment = (peak_lr - initial_lr) / warmup_steps
-
-    if global_step < warmup_steps:
-        lr = initial_lr + global_step * lr_increment  
-    else:
-        progress = ((global_step - warmup_steps) / (total_global_step - warmup_steps))
-        lr = min_lr + (peak_lr - min_lr) * 0.5 * (1 + math.cos(math.pi * progress))
-    return lr
-
-def evaluate_model(model, train_loader, val_loader, device):
-    model.eval()
-    with torch.no_grad():
-        train_loss = calc_loss_loader(train_loader, model, device)
-        val_loss = calc_loss_loader(val_loader, model, device)
-    model.train()
-    return train_loss, val_loss
+def build_model(config, fused=False, fused_output=False):
+    if config.get("architecture") in ("modern", "loop"):
+        return ModernGPT(config, fused=fused, fused_output=fused_output)
+    if "architecture" in config:
+        raise ValueError("Unknown architecture")
+    if fused or fused_output:
+        raise ValueError("Use --model modern or loop with --fused")
+    return GPTModel(config)
 
 
-def generate_and_print_sample(model, tokenizer, device, start_context):
-    model.eval()
-    context_size = model.pos_emb.weight.shape[0]
-    encoded = text_to_token_ids(start_context, tokenizer).to(device)
-    with torch.no_grad():
-        token_ids = generate_text_simple(
-            model=model, idx=encoded,
-            max_new_tokens=50, context_size=context_size
-        )
-        decoded_text = token_ids_to_text(token_ids, tokenizer)
-    model.train()
-    return decoded_text
+def make_optimizer(model, device):
+    decay, no_decay = [], []
+    for name, p in model.named_parameters():
+        group = no_decay if p.ndim == 1 or "emb" in name else decay
+        group.append(p)
+    return torch.optim.AdamW(
+        [
+            {"params": decay, "weight_decay": 0.1},
+            {"params": no_decay, "weight_decay": 0.0},
+        ],
+        lr=0.0,
+        betas=(0.9, 0.95),
+        fused=device.type == "cuda",
+    )
 
 
-def train_model_simple_with_timing(model, train_loader, train_loader_fixed, val_loader_fixed, optimizer, device,
-                                   num_epochs, global_total_step, start_context, tokenizer, grad_accum_steps):
-    train_losses, val_losses, track_tokens = [], [], []
-    total_tokens, last_tokens = 0, 0
-
-    micro_step = 0
-    global_step = 0
-    # Variables for cumulative average tokens/sec
-    cumulative_time = 0.0
-
-    # CUDA-specific timing setup
-    use_cuda = device.type == "cuda"
-    log_writer = SummaryWriter(flush_secs=5)
-
-    loss_spike_printer = LossSpikePrinter(log_writer=log_writer, tokenizer=tokenizer, spike_window=10, spike_factor=1.5)
-
-    validation_step   = max(1, int(global_total_step * 0.01))
-    print_sample_step = max(1, int(global_total_step * 0.02))
-    save_model_step   = max(1, int(global_total_step * 0.10))
+def calculate_learning_rate(step, total_steps, warmup_steps, peak_lr):
+    """One-based optimizer steps. A short pilot stops early on the full trajectory."""
+    if step <= warmup_steps:
+        return peak_lr * step / warmup_steps
+    progress = min(1.0, (step - warmup_steps) / (total_steps - warmup_steps))
+    return peak_lr * (0.1 + 0.45 * (1 + math.cos(math.pi * progress)))
 
 
-    if use_cuda:
-        t_start = torch.cuda.Event(enable_timing=True)
-        t_end = torch.cuda.Event(enable_timing=True)
-        torch.cuda.synchronize()  # Ensure all prior CUDA operations are done
-        t_start.record()          # Start the timer for the first interval
-    else:
-        t0 = time.time()          # Start the timer for the first interval
+def forward_loss(model, batch, device):
+    x, y = (t.to(device, non_blocking=True) for t in batch)
+    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        if model.training and getattr(model, "fused", False):
+            return model(x, targets=y), None
+        logits = model(x)
+        loss = nn.functional.cross_entropy(logits.flatten(0, 1), y.flatten())
+    return loss, logits
+
+
+def train_step(model, batches, optimizer, device, lr, accum):
+    for group in optimizer.param_groups:
+        group["lr"] = lr
     optimizer.zero_grad(set_to_none=True)
-    
-
-    # Main training loop
-    for epoch in range(num_epochs):
-        model.train()
-        for inp_batch, tgt_batch in train_loader:
-            micro_step += 1
-            total_tokens += inp_batch.numel()
-
-            # Forward and backward pass
-            with autocast(device_type="cuda", dtype=torch.bfloat16):
-                loss = calc_loss_batch(inp_batch, tgt_batch, model, device, loss_spike_printer, global_step)
-            (loss / grad_accum_steps).backward()
-
-            if (micro_step % grad_accum_steps) == 0:
-                grad_norm_pre = clip_grad_norm_(model.parameters(), max_norm=float("inf"), norm_type=2).item()
-                clip_grad_norm_(model.parameters(), max_norm=1.0)
-                grad_norm_post = clip_grad_norm_(model.parameters(), max_norm=float("inf"), norm_type=2).item()
-
-                log_writer.add_scalar("gradient/norm_pre_clip",  grad_norm_pre,  global_step=global_step)
-                log_writer.add_scalar("gradient/norm_post_clip", grad_norm_post, global_step=global_step)
-
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-
-                global_step += 1
-                lr = calculate_learning_rate(global_step, global_total_step)
-                for g in optimizer.param_groups:
-                    g["lr"] = lr   
-
-                # At evaluation intervals, measure elapsed time and tokens per second
-                if use_cuda:
-                    t_end.record()
-                    torch.cuda.synchronize()  # Wait for all CUDA ops to complete.
-                    elapsed = t_start.elapsed_time(t_end) / 1000  # Convert ms to seconds
-                    t_start.record()  # Reset timer for the next interval
-                else:
-                    elapsed = time.time() - t0
-                    t0 = time.time()  # Reset timer for the next interval
-
-                # Calculate tokens processed in this interval
-                tokens_interval = total_tokens - last_tokens
-                last_tokens = total_tokens
-                tps = tokens_interval / elapsed if elapsed > 0 else 0  # Tokens per second
-
-                cumulative_time += elapsed
-
-                # Compute cumulative average tokens/sec (excluding the first interval)
-                avg_tps = float(total_tokens) / cumulative_time if cumulative_time > 0 else 0
-
-                log_writer.add_scalar("learning_rate", lr, global_step=global_step)
-                log_writer.add_scalar("Loss/train_model", float(loss.item()), global_step=global_step)
-
-                log_writer.add_scalar("token/total", total_tokens, global_step=global_step)
-                log_writer.add_scalar("token/interval", tokens_interval, global_step=global_step)
-
-                log_writer.add_scalar("time/elapsed", elapsed, global_step=global_step)
-                log_writer.add_scalar("time/cumulative_time", cumulative_time, global_step=global_step)
-
-                log_writer.add_scalar("TPS/average", avg_tps, global_step=global_step)
-                log_writer.add_scalar("TPS/per_second", round(tps), global_step=global_step)
-
-                print(f"Ep {epoch+1}, Step {global_step:06d}, Step tok/sec: {round(tps)}, Avg tok/sec: {round(avg_tps)}. TrainLoss {round(loss.item())}")
+    total_loss = torch.zeros((), device=device)
+    load_time = 0.0
+    for _ in range(accum):
+        start = time.perf_counter()
+        batch = next(batches)
+        load_time += time.perf_counter() - start
+        loss, logits = forward_loss(model, batch, device)
+        del logits
+        (loss / accum).backward()
+        total_loss += loss.detach()
+    norm = clip_grad_norm_(model.parameters(), 1.0)
+    loss, norm = (total_loss / accum).item(), norm.item()
+    if not (math.isfinite(loss) and math.isfinite(norm)):
+        raise FloatingPointError(f"Non-finite loss or gradient before update: {loss=}, {norm=}")
+    optimizer.step()
+    return loss, norm, load_time
 
 
-                # logging and testing
-                if global_step % validation_step == 0:
-                    train_loss, val_loss = evaluate_model(model, train_loader_fixed, val_loader_fixed, device)
-                    log_writer.add_scalar("Loss_eval/train", train_loss, global_step=global_step)
-                    log_writer.add_scalar("Loss_eval/validation", val_loss, global_step=global_step)
-
-                    if torch.cuda.is_available():
-                        dev_idx  = torch.cuda.current_device()
-                        allocated = torch.cuda.memory_allocated(dev_idx) / 1024**3
-                        reserved  = torch.cuda.memory_reserved(dev_idx)  / 1024**3
-
-                        log_writer.add_scalar("memory/allocatedGB", allocated, global_step=global_step)
-                        log_writer.add_scalar("memory/reservedGB", reserved, global_step=global_step)
-
-
-                if global_step % print_sample_step == 0:
-                    result = generate_and_print_sample(model, tokenizer, device, start_context)
-                    log_writer.add_text("sample_response", result, global_step=global_step)
-
-                if global_step % save_model_step == 0:
-                    save_checkpoint(model, optimizer, global_step, epoch, micro_step, total_tokens, "checkpoints", f"step{global_step:06d}")
-
-    return train_losses, val_losses, track_tokens
+@torch.no_grad()
+def evaluate_model(model, loader, device):
+    """Use the same validation tokens at every step, irrespective of micro-batch size."""
+    model.eval()
+    total, count = 0.0, 0
+    probes = []
+    for batch in loader:
+        loss, logits = forward_loss(model, batch, device)
+        total += loss.item() * len(batch[0])
+        count += len(batch[0])
+        # Sample positions, not the entire [batch, sequence, vocabulary] in FP32.
+        probes.append(logits[:, ::64].contiguous())
+        del logits
+    scores = torch.cat(probes).flatten(0, 1).float()
+    log_p = scores.log_softmax(dim=-1)
+    entropy = -(log_p.exp() * log_p).sum(-1).mean().item()
+    pred = scores.argmax(-1)
+    freq = pred.bincount()
+    model.train()
+    return {"val_loss": total / count, "entropy": entropy, "top1_share": freq.max().item() / pred.numel(), "top1_id": freq.argmax().item()}
 
 
-#####################################
-# Main function calls
-#####################################
+@torch.no_grad()
+def generate_sample(model, tokenizer, device, temperature):
+    model.eval()
+    prompt = tokenizer.encode("Every effort moves you")
+    ids = torch.tensor([prompt], device=device)
+    # Sampling must not change the training RNG.
+    rng = torch.Generator(device=device).manual_seed(123)
+    for _ in range(50):
+        scores = model(ids)[:, -1, : tokenizer.n_vocab]  # ignore padding in the output head
+        if temperature:
+            values, indices = scores.topk(50)
+            choice = torch.multinomial((values / temperature).softmax(-1), 1, generator=rng)
+            token = indices.gather(1, choice)
+        else:
+            token = scores.argmax(dim=-1, keepdim=True)
+        ids = torch.cat((ids, token), dim=1)
+    model.train()
+    return tokenizer.decode(ids[0].tolist())
 
-def main(gpt_config, settings):
+
+def check_collapse(state, metrics):
+    """Distinguish an isolated spike from deteriorating loss AND repeated predictions."""
+    val, share = metrics["val_loss"], metrics["top1_share"]
+    if not all(math.isfinite(v) for v in metrics.values()):
+        raise FloatingPointError("Non-finite validation metrics")
+    # Three regressions against the best of the previous 20 evaluations
+    # warrant a diagnostic snapshot, even without repetitive output.
+    recent = state.get("recent_vals", [state["best_val"]])
+    state["val_warnings"] = state.get("val_warnings", 0) + 1 if val > 1.05 * min(recent) else 0
+    state["recent_vals"] = (recent + [val])[-20:]
+    bad = val > 1.2 * state["best_val"] and share > max(0.35, 2 * state["min_share"])
+    state["bad_evals"] = state["bad_evals"] + 1 if bad else 0
+    state["best_val"] = min(val, state["best_val"])
+    state["min_share"] = min(share, state["min_share"])
+    return state["bad_evals"] >= 3
+
+
+def save_checkpoint(path, model, optimizer, state):
+    temp = path.with_suffix(".tmp")
+    torch.save(
+        {
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "state": state,
+            "rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state() if torch.cuda.is_available() else None,
+        },
+        temp,
+    )
+    temp.replace(path)
+
+
+def main(args, config=None):
+    if config is None:
+        config = MODEL_CONFIGS[args.model]
     torch.manual_seed(123)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"PyTorch version: {torch.__version__}")
-    print(f"Using {device}")
-    if torch.cuda.is_available():
-        print(f"CUDA version: {torch.version.cuda}")
+    if device.type == "cuda":
+        if not torch.cuda.is_bf16_supported():
+            raise RuntimeError("This example uses CUDA BF16. Run on a BF16-capable GPU or CPU.")
+        torch.set_float32_matmul_precision("high")
+    length = config["context_length"]
+    per_batch = args.batch_size * length
+    if min(args.batch_size, args.tokens_per_step, args.warmup_tokens, args.peak_lr) <= 0:
+        raise ValueError("Batch size, token budgets and peak learning rate must be positive")
+    if args.tokens_per_step % per_batch:
+        raise ValueError("tokens-per-step must be divisible by batch-size * context length")
+    accum = args.tokens_per_step // per_batch
+    warmup = max(1, args.warmup_tokens // args.tokens_per_step)
+    stop = args.steps if args.stop_after is None else args.stop_after
+    if not (0 < warmup < args.steps and 0 < stop <= args.steps):
+        raise ValueError("Keep the full schedule longer than warmup. Use --stop-after for a pilot.")
 
-        capability = torch.cuda.get_device_capability()
-        if capability[0] >= 7:  # Volta (7.0+), Turing (7.5+), Ampere (8.0+), Hopper (9.0+)
-            torch.set_float32_matmul_precision("high")
-            print("Uses tensor cores")
-        else:
-            print("Tensor cores not supported on this GPU. Using default precision.")
-    print(f"Uses tensor cores: {torch.cuda.is_available()}")
-    print()
+    train = LocalBlocks(args.data, "train", length)
+    val = LocalBlocks(args.data, "val", length)
+    schedule = {"config": config, "steps": args.steps, "peak_lr": args.peak_lr, "warmup": warmup, "tokens_per_step": args.tokens_per_step}
+    files = list(zip(train.fingerprints, val.fingerprints, strict=True))
+    state = {"schedule": schedule, "files": files, "step": 0, "best_val": math.inf, "min_share": 1.0, "bad_evals": 0, "losses": []}
+    args.run.mkdir(exist_ok=True, parents=True)
+    latest = args.run / "latest.pt"
+    fused = getattr(args, "fused", False)
+    fused_output = getattr(args, "fused_output", False)
+    model = build_model(config, fused=fused, fused_output=fused_output).to(device)
+    optimizer = make_optimizer(model, device)
+    if args.resume:
+        checkpoint = torch.load(latest, map_location="cpu", weights_only=True)
+        state = checkpoint["state"]
+        if state["schedule"] != schedule or files[: len(state["files"])] != state["files"]:
+            raise ValueError("Checkpoint schedule or dataset changed")
+        state["files"] = files  # later shards may have finished converting during the pilot
+        model.load_state_dict(checkpoint["model"])
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        torch.set_rng_state(checkpoint["rng"])
+        if device.type == "cuda" and checkpoint["cuda_rng"] is not None:
+            torch.cuda.set_rng_state(checkpoint["cuda_rng"])
+        del checkpoint
+        if state["step"] > stop:
+            raise ValueError("Checkpoint is already past the requested stop")
+    elif latest.exists() or (args.run / "metrics.jsonl").exists():
+        raise FileExistsError("Run exists. Use --resume or choose another --run directory.")
 
-
-    ##############################
-    # Initialize model
-    ##############################
-
-    model = GPTModel(gpt_config)  
-    model = torch.compile(model)
-    model.to(device)
-
-    decay_params = []
-    no_decay_params = []
-
-    for name, param in model.named_parameters():
-        if param.requires_grad:
-            # Exclude embeddings, LayerNorm, and biases from weight decay
-            if any(keyword in name for keyword in ['tok_emb', 'pos_emb', 'norm', 'bias']):
-                no_decay_params.append(param)
-            else:
-                decay_params.append(param)
-    print(f"Parameters with weight decay: {len(decay_params)}")
-    print(f"Parameters without weight decay: {len(no_decay_params)}")
-
-    lr = calculate_learning_rate(0, settings["global_total_step"])
-    optimizer = torch.optim.AdamW([
-        {'params': decay_params, 'weight_decay': settings["weight_decay"]},
-        {'params': no_decay_params, 'weight_decay': 0.0}
-    ], lr=lr, fused=True)
-
-    train_loader, val_loader = fineweb_dataloader.get_fineweb_loaders(
-        max_length=gpt_config["context_length"], batch_size=settings["batch_size"], num_workers=4, add_eot=True
-    )
-
-    train_eval_loader, val_eval_loader = fineweb_dataloader.make_fixed_eval_loaders(
-        train_loader, val_loader, max_train_batches=8, max_val_batches=16
-    )
- 
-
-    ##############################
-    # Train model
-    ##############################
-
+    log_path = args.run / "metrics.jsonl"
+    blocks_per_step = accum * args.batch_size
+    first, end = state["step"] * blocks_per_step, stop * blocks_per_step
+    if end > len(train):
+        raise ValueError(f"Need {end} blocks, found {len(train)}. Prepare more shards or use --stop-after.")
     tokenizer = tiktoken.get_encoding("gpt2")
-
-    train_losses, val_losses, tokens_seen = train_model_simple_with_timing(
-        model=model,
-        train_loader=train_loader,
-        train_loader_fixed=train_eval_loader,
-        val_loader_fixed=val_eval_loader,
-        optimizer=optimizer,
-        device=device,
-        num_epochs=settings["num_epochs"],
-        global_total_step=settings["global_total_step"],
-        start_context="Every effort moves you",
-        tokenizer=tokenizer,
-        grad_accum_steps=settings["grad_accum_steps"]
+    eval_ids = held_out_indices(train, val, tokenizer.eot_token)[:64]
+    if args.resume and state.get("eval_ids", list(range(64))) != eval_ids:
+        print("New shards revealed duplicate validation blocks. Resetting the validation alarm baseline.")
+        state.update(best_val=math.inf, min_share=1., bad_evals=0, recent_vals=[math.inf], val_warnings=0)
+    state["eval_ids"] = eval_ids
+    val_loader = DataLoader(val, batch_size=min(4, args.batch_size), sampler=eval_ids)
+    # A crash may leave logs ahead of the last atomic checkpoint.
+    if args.resume and log_path.exists():
+        with log_path.open("r+b") as log:
+            while entry := log.readline():
+                if json.loads(entry)["step"] == state["step"]:
+                    log.truncate()
+                    break
+    batches = iter(DataLoader(train, batch_size=args.batch_size, sampler=range(first, end), pin_memory=device.type == "cuda"))
+    print(
+        f"{config.get('architecture', 'gpt')} | {fused=} {fused_output=} | "
+        f"{device} | {sum(p.numel() for p in model.parameters()):,} parameters | "
+        f"{args.batch_size} x {length} x {accum} = {args.tokens_per_step:,} tokens/update | "
+        f"warmup {warmup}, steps {state['step'] + 1}..{stop}/{args.steps}",
+        flush=True,
     )
+    net = torch.compile(model) if args.compile else model
+    with SummaryWriter(str(args.run), flush_secs=10, purge_step=state["step"] + 1) as writer, log_path.open("a") as log:
+        for step in range(state["step"] + 1, stop + 1):
+            lr = calculate_learning_rate(step, args.steps, warmup, args.peak_lr)
+            t0 = time.perf_counter()
+            try:
+                loss, norm, wait = train_step(net, batches, optimizer, device, lr, accum)
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                elapsed = time.perf_counter() - t0
+                state["step"] = step
+                window = state["losses"]
+                spike = len(window) == 100 and loss > 1.5 * sum(window) / len(window)
+                window.append(loss)
+                state["losses"] = window[-100:]
+                stats = {
+                    "step": step,
+                    "tokens": step * args.tokens_per_step,
+                    "lr": lr,
+                    "loss": loss,
+                    "grad_norm": norm,
+                    "tps": round(args.tokens_per_step / elapsed),
+                    "load_ms": round(1000 * wait, 2),
+                    "spike": int(spike),
+                }
+                if device.type == "cuda":
+                    stats["peak_GiB"] = torch.cuda.max_memory_allocated() / 2**30
+                    stats["reserved_GiB"] = torch.cuda.max_memory_reserved() / 2**30
+                if step == 1 or step % 50 == 0 or step == stop:
+                    metrics = evaluate_model(model, val_loader, device)
+                    stats.update(metrics)
+                    if check_collapse(state, metrics):
+                        raise FloatingPointError(f"Possible collapse after three bad evaluations: {metrics}")
+                    stats["val_warnings"] = state["val_warnings"]
+                    if state["val_warnings"] == 3:
+                        print(f"Warning at step {step}: validation loss up over 5% for three evaluations")
+                        save_checkpoint(args.run / f"warning-{step}.pt", model, optimizer, state)
+            except FloatingPointError as error:
+                # Do not replace the last good checkpoint with a broken model.
+                diagnostic = {"step": step, "first_block": (step - 1) * blocks_per_step, "reason": str(error)}
+                (args.run / "failure.json").write_text(json.dumps(diagnostic))
+                raise
+            if spike:
+                # These block numbers replay the exact offending batch without logging full documents.
+                stats["first_block"] = (step - 1) * blocks_per_step
+            for key, value in stats.items():
+                writer.add_scalar(key, value, step)
+            if step % 500 == 0 or step == stop:
+                stats["probes"] = run_probes(model, tokenizer, device)
+                for task, scores in stats["probes"].items():
+                    writer.add_scalar(f"probes/{task}", scores["accuracy"], step)
+                for name, temp in (("greedy", 0.0), ("top_k", 0.8)):
+                    stats[name] = generate_sample(model, tokenizer, device, temp)
+                    writer.add_text(name, stats[name], step)
+                if not state["bad_evals"]:
+                    save_checkpoint(latest, model, optimizer, state)
+                    # latest.pt is atomically replaced, so a hard link keeps these weights frozen.
+                    archive = args.run / f"step-{step}.pt"
+                    if step % 2500 == 0 and not archive.exists():
+                        archive.hardlink_to(latest)
+            print(json.dumps(stats), file=log, flush=True)
+            if step % 10 == 0 or spike or "val_loss" in stats:
+                print(
+                    f"Step {step} | loss {loss:.4f} | lr {lr:.3g} | norm {norm:.3f} | "
+                    f"{stats['tps']:,} tok/s | val {stats.get('val_loss', '-')}",
+                    flush=True,
+                )
 
-    return train_losses, val_losses, tokens_seen, model
-
-
-def save_checkpoint(model, optimizer, global_step, epoch, micro_step, total_tokens, folder, filename):
-    compiled = hasattr(model, "_orig_mod")
-    os.makedirs(folder, exist_ok=True) 
-    filepath = os.path.join(folder, f"{filename}-checkpoint.pth")
-    
-    checkpoint = {
-        'model_state_dict': model._orig_mod.state_dict() if compiled else model.state_dict(),
-        'optimizer_state_dict': optimizer.state_dict(),
-        'global_step': global_step,
-        'epoch': epoch,
-        'micro_step': micro_step,
-        'total_tokens': total_tokens,
-        'config': None  # You can add your GPT_CONFIG_124M here if needed
-    }
-    
-    torch.save(checkpoint, filepath)
-    print(f"Checkpoint saved: {filepath}")
-
-
-class LossSpikePrinter:
-    def __init__(self, log_writer, tokenizer, spike_window=10, spike_factor=1.5):
-        assert spike_window >= 2
-        self.writer = log_writer
-        self.tokenizer = tokenizer
-        self.spike_window = int(spike_window)
-        self.spike_factor = float(spike_factor)
-        self._loss_hist = []
-
-    def _should_log(self, cur_loss: float, step) -> bool:
-        if len(self._loss_hist) == self.spike_window:
-            avg_prev = sum(self._loss_hist) / self.spike_window
-
-            self.writer.add_scalar("spike_debug/loss_ratio", cur_loss/avg_prev, global_step=step)
-
-            return cur_loss > avg_prev * self.spike_factor
-        return False
-    
-    def _update_loss(self, loss_f):
-        self._loss_hist.append(loss_f)
-        if len(self._loss_hist) > self.spike_window:
-            self._loss_hist = self._loss_hist[-self.spike_window:]
-
-    def _decode_batch(self, ids_batch):
-        # ids_batch: [B, T]
-        rows = ids_batch.detach().cpu().tolist()
-        return "\n\n".join(f"[seq {i}] {self.tokenizer.decode(seq)}" for i, seq in enumerate(rows))
-
-    @torch.no_grad()
-    def log_large_loss(self, logits: torch.Tensor, loss: torch.Tensor, step: int,
-                       input_ids: torch.Tensor, target_ids: torch.Tensor):
-        loss_f = float(loss.detach().item())
-        if not self._should_log(loss_f, step):
-            self.writer.add_scalar("spike_debug/should_log", 0, global_step=step)
-            self._update_loss(loss_f)
-            return
-
-        self.writer.add_scalar("spike_debug/should_log", 1, global_step=step)
-        self._update_loss(loss_f)
-
-        # Predictions from current logits (no extra forward)
-        pred_ids = logits.detach().argmax(dim=-1)  # [B, T]
-
-        # TensorBoard
-        # self.writer.add_scalar("debug/loss_spike_value", loss_f, global_step=step)
-        # self.writer.add_histogram("debug/logits_batch_hist", logits.detach().float().cpu(), global_step=step)
-
-        # Decoded whole-batch text (inputs / targets / preds)
-        inp_txt = self._decode_batch(input_ids)
-        self.writer.add_text(f"debug-{loss_f:.2f}/input_text_batch", inp_txt, global_step=step)
-
-        tgt_txt = self._decode_batch(target_ids)
-        self.writer.add_text(f"debug-{loss_f:.2f}/target_text_batch", tgt_txt, global_step=step)
-
-        pred_txt = self._decode_batch(pred_ids)
-        self.writer.add_text(f"debug-{loss_f:.2f}/pred_text_batch",   pred_txt, global_step=step)
-
-        print(f"{step}: loss: {loss_f:.2f}\n {inp_txt} \n {tgt_txt} \n {pred_txt}")
 
 if __name__ == "__main__":
-    load_dotenv(dotenv_path=Path("/teamspace/studios/this_studio/LLMs-from-scratch/.env")) 
-    GPT_CONFIG_124M = {
-        "vocab_size": 50304,     # Vocabulary size
-        "context_length": 1024,  # Input tokens per training example
-        "emb_dim": 768,          # Embedding dimension
-        "n_heads": 12,           # Number of attention heads
-        "n_layers": 12,          # Number of layers
-        "drop_rate": 0,        # Dropout rate
-        "qkv_bias": False        # Query-key-value bias
-    }
-
-    OTHER_SETTINGS = {
-        "num_epochs": 1,
-        "batch_size": 64,
-        "weight_decay": 0.1,
-        "global_total_step" : 30000,
-        "grad_accum_steps": 2
-    }
-
-    train_losses, val_losses, tokens_seen, model = main(GPT_CONFIG_124M, OTHER_SETTINGS)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--run", type=Path, required=True)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--tokens-per-step", type=int, default=131072)
+    parser.add_argument("--steps", type=int, default=30000)
+    parser.add_argument("--warmup-tokens", type=int, default=375_000_000)
+    parser.add_argument("--peak-lr", type=float, default=3e-4)
+    parser.add_argument("--stop-after", type=int, help="Stop at this update without shortening the LR curve")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--model", choices=MODEL_CONFIGS, default="gpt")
+    parser.add_argument("--fused", action="store_true", help="Use Liger CUDA kernels with modern or loop")
+    parser.add_argument("--fused-output", action="store_true", help="Fuse the output projection with cross entropy in chunks")
+    parser.add_argument("--compile", action="store_true")
+    main(parser.parse_args())
