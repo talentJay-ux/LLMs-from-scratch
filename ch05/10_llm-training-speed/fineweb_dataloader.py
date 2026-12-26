@@ -250,6 +250,41 @@ class LocalBlocks(TorchDataset):
         return block[:-1], block[1:]
 
 
+def document_spans(tokens, eot):
+    """Fingerprint whole documents without retokenizing or loading a full shard into RAM."""
+    start = 0
+    view = memoryview(tokens)
+    chunk = 4_000_000
+    for offset in range(0, len(tokens), chunk):
+        ends = np.flatnonzero(tokens[offset : offset + chunk] == eot) + offset
+        for end in ends.tolist():
+            yield start, end, hashlib.sha256(view[start:end]).digest()
+            start = end + 1
+    if start != len(tokens):
+        raise ValueError("Missing final document boundary")
+
+
+def held_out_indices(train, val, eot):
+    """Different FineWeb IDs can have identical text. Exclude affected validation blocks only."""
+    unseen = {digest for file in val.files for _, _, digest in document_spans(file, eot)}
+    for file in train.files:
+        unseen.difference_update(digest for _, _, digest in document_spans(file, eot))
+
+    keep = []
+    for file, order in zip(val.files, val.order, strict=True):
+        valid = np.ones(len(order), dtype=bool)
+        for start, end, digest in document_spans(file, eot):
+            if digest not in unseen:
+                # Include the previous block if its last target is the first token of this document.
+                valid[max(0, start - 1) // val.length : end // val.length + 1] = False
+        keep.append(valid[order])
+    indices = np.flatnonzero(np.concatenate(keep))
+    if not len(indices):
+        raise ValueError("No validation blocks left after removing training duplicates")
+    print(f"Excluded {len(val) - len(indices)} of {len(val)} validation blocks with duplicate content")
+    return indices.tolist()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Turn FineWeb Parquet files into local GPT-2 tokens.")
     parser.add_argument("--data", type=Path, required=True)

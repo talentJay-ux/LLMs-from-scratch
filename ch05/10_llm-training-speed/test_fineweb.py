@@ -62,6 +62,23 @@ def test_local_data(corpus):
         fw.LocalBlocks(corpus, "train", 16)
 
 
+def test_content_overlap_across_shards():
+    # "abc" occurs in train and val under different IDs. Its first token is
+    # both the final target of block 0 and the first input of block 1.
+    train_set = SimpleNamespace(files=[np.array([97, 98, 99, 127], dtype="<u2")])
+
+    class Val:
+        def __init__(self):
+            self.length = 4
+            self.files = [np.array([1, 2, 3, 127, 97, 98, 99, 127, 4, 5, 6, 7, 127], dtype="<u2")]
+            self.order = [[2, 0, 1]]
+
+        def __len__(self):
+            return 3
+
+    assert fw.held_out_indices(train_set, Val(), 127) == [0]
+
+
 def test_schedule_and_alarm():
     def lr(step):
         return train.calculate_learning_rate(step, 30000, 2861, 3e-4)

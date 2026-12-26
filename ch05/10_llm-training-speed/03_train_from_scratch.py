@@ -21,7 +21,7 @@ from pathlib import Path
 
 import tiktoken
 import torch
-from fineweb_dataloader import LocalBlocks
+from fineweb_dataloader import LocalBlocks, held_out_indices
 from torch import nn
 from torch.nn.utils import clip_grad_norm_
 from torch.utils.data import DataLoader
@@ -301,7 +301,6 @@ def main(args, config=GPT_CONFIG):
 
     train = LocalBlocks(args.data, "train", length)
     val = LocalBlocks(args.data, "val", length)
-    val_loader = DataLoader(val, batch_size=min(4, args.batch_size), sampler=range(min(len(val), 64)))
     schedule = {"config": config, "steps": args.steps, "peak_lr": args.peak_lr, "warmup": warmup, "tokens_per_step": args.tokens_per_step}
     files = list(zip(train.fingerprints, val.fingerprints, strict=True))
     state = {"schedule": schedule, "files": files, "step": 0, "best_val": math.inf, "min_share": 1.0, "bad_evals": 0, "losses": []}
@@ -331,6 +330,13 @@ def main(args, config=GPT_CONFIG):
     first, end = state["step"] * blocks_per_step, stop * blocks_per_step
     if end > len(train):
         raise ValueError(f"Need {end} blocks, found {len(train)}. Prepare more shards or use --stop-after.")
+    tokenizer = tiktoken.get_encoding("gpt2")
+    eval_ids = held_out_indices(train, val, tokenizer.eot_token)[:64]
+    if args.resume and state.get("eval_ids", list(range(64))) != eval_ids:
+        print("New shards revealed duplicate validation blocks. Resetting the validation alarm baseline.")
+        state.update(best_val=math.inf, min_share=1., bad_evals=0)
+    state["eval_ids"] = eval_ids
+    val_loader = DataLoader(val, batch_size=min(4, args.batch_size), sampler=eval_ids)
     # A crash may leave logs ahead of the last atomic checkpoint.
     if args.resume and log_path.exists():
         with log_path.open("r+b") as log:
@@ -346,7 +352,6 @@ def main(args, config=GPT_CONFIG):
         flush=True,
     )
     net = torch.compile(model) if args.compile else model
-    tokenizer = tiktoken.get_encoding("gpt2")
     with SummaryWriter(str(args.run), flush_secs=10, purge_step=state["step"] + 1) as writer, log_path.open("a") as log:
         for step in range(state["step"] + 1, stop + 1):
             lr = calculate_learning_rate(step, args.steps, warmup, args.peak_lr)
