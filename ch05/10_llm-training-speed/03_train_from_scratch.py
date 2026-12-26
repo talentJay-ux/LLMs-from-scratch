@@ -22,6 +22,8 @@ from pathlib import Path
 import tiktoken
 import torch
 from fineweb_dataloader import LocalBlocks, held_out_indices
+from modern_gpt import LOOP_CONFIG, MODERN_CONFIG, ModernGPT
+from progress_probes import run_probes
 from torch import nn
 from torch.nn.utils import clip_grad_norm_
 from torch.utils.data import DataLoader
@@ -157,6 +159,19 @@ GPT_CONFIG = {
 }
 
 
+MODEL_CONFIGS = {"gpt": GPT_CONFIG, "modern": MODERN_CONFIG, "loop": LOOP_CONFIG}
+
+
+def build_model(config, fused=False, fused_output=False):
+    if config.get("architecture") in ("modern", "loop"):
+        return ModernGPT(config, fused=fused, fused_output=fused_output)
+    if "architecture" in config:
+        raise ValueError("Unknown architecture")
+    if fused or fused_output:
+        raise ValueError("Use --model modern or loop with --fused")
+    return GPTModel(config)
+
+
 def make_optimizer(model, device):
     decay, no_decay = [], []
     for name, p in model.named_parameters():
@@ -184,6 +199,8 @@ def calculate_learning_rate(step, total_steps, warmup_steps, peak_lr):
 def forward_loss(model, batch, device):
     x, y = (t.to(device, non_blocking=True) for t in batch)
     with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        if model.training and getattr(model, "fused", False):
+            return model(x, targets=y), None
         logits = model(x)
         loss = nn.functional.cross_entropy(logits.flatten(0, 1), y.flatten())
     return loss, logits
@@ -285,7 +302,9 @@ def save_checkpoint(path, model, optimizer, state):
     temp.replace(path)
 
 
-def main(args, config=GPT_CONFIG):
+def main(args, config=None):
+    if config is None:
+        config = MODEL_CONFIGS[args.model]
     torch.manual_seed(123)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
@@ -311,7 +330,9 @@ def main(args, config=GPT_CONFIG):
     state = {"schedule": schedule, "files": files, "step": 0, "best_val": math.inf, "min_share": 1.0, "bad_evals": 0, "losses": []}
     args.run.mkdir(exist_ok=True, parents=True)
     latest = args.run / "latest.pt"
-    model = GPTModel(config).to(device)
+    fused = getattr(args, "fused", False)
+    fused_output = getattr(args, "fused_output", False)
+    model = build_model(config, fused=fused, fused_output=fused_output).to(device)
     optimizer = make_optimizer(model, device)
     if args.resume:
         checkpoint = torch.load(latest, map_location="cpu", weights_only=True)
@@ -351,6 +372,7 @@ def main(args, config=GPT_CONFIG):
                     break
     batches = iter(DataLoader(train, batch_size=args.batch_size, sampler=range(first, end), pin_memory=device.type == "cuda"))
     print(
+        f"{config.get('architecture', 'gpt')} | {fused=} {fused_output=} | "
         f"{device} | {sum(p.numel() for p in model.parameters()):,} parameters | "
         f"{args.batch_size} x {length} x {accum} = {args.tokens_per_step:,} tokens/update | "
         f"warmup {warmup}, steps {state['step'] + 1}..{stop}/{args.steps}",
@@ -404,6 +426,9 @@ def main(args, config=GPT_CONFIG):
             for key, value in stats.items():
                 writer.add_scalar(key, value, step)
             if step % 500 == 0 or step == stop:
+                stats["probes"] = run_probes(model, tokenizer, device)
+                for task, scores in stats["probes"].items():
+                    writer.add_scalar(f"probes/{task}", scores["accuracy"], step)
                 for name, temp in (("greedy", 0.0), ("top_k", 0.8)):
                     stats[name] = generate_sample(model, tokenizer, device, temp)
                     writer.add_text(name, stats[name], step)
@@ -433,5 +458,8 @@ if __name__ == "__main__":
     parser.add_argument("--peak-lr", type=float, default=3e-4)
     parser.add_argument("--stop-after", type=int, help="Stop at this update without shortening the LR curve")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--model", choices=MODEL_CONFIGS, default="gpt")
+    parser.add_argument("--fused", action="store_true", help="Use Liger CUDA kernels with modern or loop")
+    parser.add_argument("--fused-output", action="store_true", help="Fuse the output projection with cross entropy in chunks")
     parser.add_argument("--compile", action="store_true")
     main(parser.parse_args())

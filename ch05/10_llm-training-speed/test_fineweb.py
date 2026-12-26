@@ -104,12 +104,21 @@ def test_val_warning_does_not_stop_training():
     assert state["val_warnings"] == 0
 
 
-def test_resume_matches_uninterrupted(corpus, monkeypatch):
+@pytest.mark.parametrize("model_name", ("gpt", "modern", "loop"))
+def test_resume_matches_uninterrupted(corpus, monkeypatch, model_name):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(train.tiktoken, "get_encoding", lambda _: Encoder())
     monkeypatch.setattr(train, "generate_sample", lambda *a: "sample")
-    cfg = {**train.GPT_CONFIG, "context_length": 16, "n_heads": 2, "n_layers": 1, "emb_dim": 16, "vocab_size": 128}
+    monkeypatch.setattr(train, "run_probes", lambda *a: {"count": {"accuracy": 0.5}})
+    cfg = {**train.MODEL_CONFIGS[model_name], "context_length": 16, "n_heads": 2, "n_layers": 1, "emb_dim": 16, "vocab_size": 128}
+    if model_name != "gpt":
+        cfg.update(n_kv_heads=1, hidden_dim=32)
+    if model_name == "loop":
+        cfg["loop_layers"] = 1
     args = SimpleNamespace(
+        model=model_name,
+        fused=False,
+        fused_output=False,
         data=corpus,
         run=corpus / "base",
         peak_lr=3e-4,
@@ -134,6 +143,9 @@ def test_resume_matches_uninterrupted(corpus, monkeypatch):
     assert [s["tokens"] for s in steps] == [64, 128, 192, 256]
     assert steps[1]["lr"] == 3e-4
     assert steps[-1]["lr"] == pytest.approx(3e-5)
+    assert steps[-1]["probes"]["count"]["accuracy"] == 0.5
+    with pytest.raises(ValueError, match="changed"):
+        train.main(args, {**cfg, "n_layers": 2})
     args.peak_lr *= 2
     with pytest.raises(ValueError, match="changed"):
         train.main(args, cfg)
