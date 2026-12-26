@@ -1,16 +1,30 @@
-import os
-import time
-from datasets import load_dataset
+"""Prepare FineWeb shards once for 03. Example 04 keeps its streaming API.
+
+    python -m pip install torch numpy tiktoken pyarrow huggingface_hub tensorboard
+    python fineweb_dataloader.py --data ~/fineweb --download
+
+Already have the Parquet files? Put them in ~/fineweb/raw and omit --download.
+Each shard gets train.bin, val.bin and metadata.json. Keep them together.
+"""
+import argparse
+import hashlib
+import json
+import zlib
+from bisect import bisect_right
+from pathlib import Path
+
+import numpy as np
 import tiktoken
 import torch
-from torch.utils.data import DataLoader, IterableDataset, Dataset as TorchDataset, get_worker_info
+from torch.utils.data import DataLoader, IterableDataset
+from torch.utils.data import Dataset as TorchDataset
 
 MIN_LANGUAGE_SCORE = 0.9
 
 def is_en_high_conf(ex):
     if ex.get("language") != "en":
         return False
-    if ex.get("language_score", 0.0) < MIN_LANGUAGE_SCORE:
+    if not (ex.get("language_score") or 0.0) >= MIN_LANGUAGE_SCORE:
         return False
     for k in ("text", "content", "body", "document"):
         if isinstance(ex.get(k), str) and ex[k].strip():
@@ -33,13 +47,8 @@ class TokenBlockIterableDataset(IterableDataset):
         self.EOT = encoder.encode("<|endoftext|>", allowed_special={"<|endoftext|>"})[0]
 
     def __iter__(self):
-        it = self.stream
-        wi = get_worker_info()
-        if wi is not None and wi.num_workers > 1: # multithread dataloader 
-            it = self.stream.shard(num_shards=wi.num_workers, index=wi.id, contiguous=True)
-
         buf = []
-        for ex in it: # generator
+        for ex in self.stream:  # Hugging Face already partitions shards by worker.
             if not ex:
                 continue
             text = ex.get("text", "")
@@ -116,6 +125,8 @@ def get_fineweb_loaders(max_length=1024, batch_size=32, val_mod=100, num_workers
     """
     train_loader, val_loader
     """
+    from datasets import load_dataset
+
     fineweb = load_dataset("HuggingFaceFW/fineweb", split="train", streaming=True)
     fineweb = fineweb.filter(is_en_high_conf)
     fineweb = fineweb.map(to_text)
@@ -146,72 +157,120 @@ def get_fineweb_loaders(max_length=1024, batch_size=32, val_mod=100, num_workers
 
     return train_loader, val_loader
 
+
+# Example 03. Each raw file becomes a pair of flat arrays of GPT-2 token IDs.
+REVISION = "9bb295ddab0e05d785b879661af7260fed5140fc"
+
+
+def is_validation(doc_id):
+    return zlib.crc32(doc_id.encode("utf-8")) % 100 == 0
+
+
+def prepare_shard(source, root, encoder, threads=6):
+    import pyarrow.parquet as pq
+
+    output = root / source.stem
+    if (output / "metadata.json").exists():
+        meta = json.loads((output / "metadata.json").read_text())
+        if meta.get("source_bytes", source.stat().st_size) != source.stat().st_size:
+            raise ValueError(f"Source changed: {source}. Prepare in a new directory.")
+        return
+    # An interrupted conversion never exposes a partial shard to the trainer.
+    temp = root / (source.stem + ".partial")
+    temp.mkdir(parents=True, exist_ok=True)
+    counts = {"train": 0, "val": 0}
+    docs = {"train": 0, "val": 0}
+    hashes = {split: hashlib.sha256() for split in counts}
+    parquet = pq.ParquetFile(source)
+    columns = ["id", "text", "language", "language_score"]
+    with (temp / "train.bin").open("wb") as train, (temp / "val.bin").open("wb") as val:
+        for batch in parquet.iter_batches(batch_size=2048, columns=columns):
+            rows = [r for r in batch.to_pylist() if is_en_high_conf(r)]
+            tokens = encoder.encode_ordinary_batch([r["text"] for r in rows], num_threads=threads)
+            buffers = {"train": [], "val": []}
+            for row, ids in zip(rows, tokens):
+                split = "val" if is_validation(row["id"]) else "train"
+                buffers[split].extend(ids)
+                buffers[split].append(encoder.eot_token)
+                docs[split] += 1
+            for split, file in (("train", train), ("val", val)):
+                data = np.asarray(buffers[split], dtype="<u2")
+                file.write(data)
+                hashes[split].update(data)
+                counts[split] += len(data)
+
+    meta = {
+        "source": source.name,
+        "source_bytes": source.stat().st_size,
+        "rows": parquet.metadata.num_rows,
+        "documents": docs,
+        "tokens": counts,
+        "sha256": {s: h.hexdigest() for s, h in hashes.items()},
+    }
+    (temp / "metadata.json").write_text(json.dumps(meta, indent=2))
+    temp.rename(output)
+    print(source.name, "documents", docs, "tokens", counts, flush=True)
+
+
+class LocalBlocks(TorchDataset):
+    """Shuffle blocks within each file, so RAM only needs to cache one file at a time."""
+
+    def __init__(self, root, split, length=1024, seed=123):
+        self.length = length
+        self.files, self.order, self.fingerprints = [], [], []
+        self.offsets = [0]
+        for path in sorted(Path(root).glob("*/metadata.json")):
+            if path.parent.name.endswith(".partial"):
+                continue
+            meta = json.loads(path.read_text())
+            file = path.parent / f"{split}.bin"
+            count = meta["tokens"][split]
+            if file.stat().st_size != 2 * count:
+                raise ValueError(f"Truncated token file: {file}")
+            self.fingerprints.append(meta["sha256"][split])
+            n = (count - 1) // length  # one extra token for the last target
+            if n <= 0:
+                continue
+            self.files.append(np.memmap(file, dtype="<u2", mode="r"))
+            rng = np.random.default_rng(seed + len(self.files))
+            self.order.append(rng.permutation(n))
+            self.offsets.append(self.offsets[-1] + n)
+        if not self.files:
+            raise ValueError(f"No {split} blocks in {root}. Run fineweb_dataloader.py first.")
+
+    def __len__(self):
+        return self.offsets[-1]
+
+    def __getitem__(self, i):
+        if not 0 <= i < len(self):
+            raise IndexError(i)
+        shard = bisect_right(self.offsets, i) - 1
+        start = self.order[shard][i - self.offsets[shard]] * self.length
+        block = torch.from_numpy(self.files[shard][start : start + self.length + 1].astype(np.int64))
+        return block[:-1], block[1:]
+
+
 if __name__ == "__main__":
-    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-    os.environ["HF_TOKEN"] = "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"
+    parser = argparse.ArgumentParser(description="Turn FineWeb Parquet files into local GPT-2 tokens.")
+    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--download", action="store_true", help="Download the pinned public sample-10BT")
+    parser.add_argument("--threads", type=int, default=6)
+    args = parser.parse_args()
+    raw = args.data / "raw"
+    if args.download:
+        from huggingface_hub import snapshot_download
 
-    # max_length = 1024
-    # batch_size = 32
-    # VAL_MOD = 100  # 1%
-    # num_workers = 4
-
-    # fineweb = load_dataset("HuggingFaceFW/fineweb", split="train", streaming=True)
-    # fineweb = fineweb.filter(is_en_high_conf)
-    # fineweb = fineweb.map(to_text)
-
-    # train_stream = fineweb.filter(lambda ex, idx: (idx % VAL_MOD) != 0, with_indices=True)
-    # val_stream   = fineweb.filter(lambda ex, idx: (idx % VAL_MOD) == 0, with_indices=True)
-
-    # train_ds = TokenBlockIterableDataset(train_stream, encoder=tiktoken.get_encoding("gpt2"), max_length=max_length, add_eot=True)
-    # validation_ds = TokenBlockIterableDataset(val_stream, encoder=tiktoken.get_encoding("gpt2"), max_length=max_length, add_eot=True)
-
-    # train_loader = DataLoader(
-    #     train_ds,
-    #     batch_size=batch_size,
-    #     shuffle=False,        
-    #     drop_last=True, # if last batch < batch_size then drop it
-    #     num_workers=num_workers, 
-    #     pin_memory=True
-    # )
-
-    # val_loader = DataLoader(
-    #     validation_ds,
-    #     batch_size=batch_size,
-    #     shuffle=False,
-    #     drop_last=True,
-    #     num_workers=num_workers,
-    #     pin_memory=True
-    # )
-
-
-
-    # train_loader, val_loader = get_fineweb_loaders(num_workers=4)
-
- 
-    # start = time.time()
-    # n_tokens = 0
-    # n_batches = 0
-    # for xb, yb in val_loader:
-    #     n_batches += 1
-    #     n_tokens += xb.numel()  # 每个 batch 的 token 数
-    #     if n_batches % 100 == 0:
-    #         elapsed = time.time() - start
-    #         print(f"[{n_batches} batches] {n_tokens} tokens, {n_tokens/elapsed:.1f} tok/s")
-
-    train_loader, val_loader = get_fineweb_loaders(
-        max_length=1024, batch_size=32, num_workers=4, add_eot=True
-    )
-
-    train_eval_loader, val_eval_loader = make_fixed_eval_loaders(
-        train_loader, val_loader, max_train_batches=8, max_val_batches=8
-    )
-
-    start = time.time()
-    n_tokens = 0
-    n_batches = 0
-    for xb, yb in train_eval_loader:
-        n_batches += 1
-        n_tokens += xb.numel()  # 每个 batch 的 token 数
-        if n_batches % 8 == 0:
-            elapsed = time.time() - start
-            print(f"[{n_batches} batches] {n_tokens} tokens, {n_tokens/elapsed:.1f} tok/s")
+        snapshot_download(
+            "HuggingFaceFW/fineweb",
+            repo_type="dataset",
+            revision=REVISION,
+            allow_patterns="sample/10BT/*.parquet",
+            local_dir=raw,
+            token=False,
+        )
+    paths = sorted(raw.rglob("*.parquet"))
+    if not paths:
+        parser.error(f"No Parquet files in {raw}. Use --download or supply local files.")
+    tokenizer = tiktoken.get_encoding("gpt2")
+    for path in paths:
+        prepare_shard(path, args.data, tokenizer, args.threads)
